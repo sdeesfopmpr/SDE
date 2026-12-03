@@ -10,7 +10,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <meta name="apple-mobile-web-app-title" content="SDE">
 <meta name="application-name" content="SDE">
-<meta name="sde-versao" content="2026-11-26.1">
+<meta name="sde-versao" content="2026-12-03.1">
 <title>SDE · EsFO</title>
 <script>try { if (localStorage.getItem("sde-tema") === "escuro") document.documentElement.dataset.tema = "escuro"; } catch (e) {}</script>
 <style>
@@ -1241,7 +1241,9 @@ import {
 } from "https://www.gstatic.com/firebasejs/13.0.0/firebase-auth.js";
 import {
   getFirestore, doc, getDoc, collection, onSnapshot, writeBatch, updateDoc, serverTimestamp,
-  query, where, Timestamp, setDoc, getDocs, deleteField, deleteDoc, Bytes, orderBy, limit
+  query, where, Timestamp, setDoc, getDocs, deleteField, deleteDoc, Bytes, orderBy, limit,
+  initializeFirestore, persistentLocalCache, persistentMultipleTabManager, terminate, clearIndexedDbPersistence,
+  getDocFromCache, getDocsFromCache, getCountFromServer
 } from "https://www.gstatic.com/firebasejs/13.0.0/firebase-firestore.js";
 
 // ================== Configuração do Firebase ==================
@@ -1257,7 +1259,16 @@ const firebaseConfig = {
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 auth.languageCode = "pt-BR";
-const db = getFirestore(app);
+// Cópia dos dados no aparelho (IndexedDB): ao reabrir o sistema, o Firebase só cobra o que mudou (economia de
+// leituras, 03/12). Se o navegador não permitir (ex.: aba anônima), segue como antes, sem cópia.
+let db;
+try { db = initializeFirestore(app, { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) }); }
+catch (err) { console.warn("Sem cópia local do Firestore:", err); db = getFirestore(app); }
+/** Apaga a cópia local (troca de usuário no mesmo navegador ou "Sair") e recarrega a página. */
+async function limparCopiaLocal() {
+  try { await terminate(db); await clearIndexedDbPersistence(db); } catch (err) { console.warn(err); }
+  location.reload();
+}
 
 // ================== Constantes ==================
 const NIVEIS = {
@@ -1516,11 +1527,17 @@ onAuthStateChanged(auth, (user) => {
     if (!ocupado) mostrar("v-login");
     return;
   }
+  // outro usuário entrou neste navegador: a cópia local do anterior é apagada antes de continuar
+  let uidAnterior = null;
+  try { uidAnterior = localStorage.getItem("sde-uid"); localStorage.setItem("sde-uid", user.uid); } catch {}
+  if (uidAnterior && uidAnterior !== user.uid) { mostrar("v-carregando"); limparCopiaLocal(); return; }
   $("#usuarioTopo").hidden = false;
   $("#topoNome").textContent = user.email;
   if (!ocupado) mostrar("v-carregando");
 
   pararPerfil = onSnapshot(doc(db, "usuarios", user.uid), (snap) => {
+    // a situação da conta (ativa, pendente, bloqueada, nível) vem sempre do servidor, como antes da cópia local
+    if (snap.metadata.fromCache && navigator.onLine && !perfilCarregado) return;
     perfil = snap.exists() ? { id: snap.id, ...snap.data() } : null;
     perfilCarregado = true;
     if ($("#dlgInfo").open) desenharInfo();
@@ -1574,7 +1591,12 @@ function mostrarStatus(icone, titulo, texto) {
   mostrar("v-status");
 }
 
-$("#btnSair").addEventListener("click", () => { fecharMenu(); signOut(auth); });
+$("#btnSair").addEventListener("click", async () => {
+  fecharMenu();
+  try { localStorage.removeItem("sde-uid"); } catch {}
+  await signOut(auth);
+  limparCopiaLocal();      // computador compartilhado: não deixa os dados no navegador
+});
 
 // ---------- Menu do usuário (clicar no nome) ----------
 function fecharMenu() { $("#menuUsuario").hidden = true; $("#btnUsuario").setAttribute("aria-expanded", "false"); }
@@ -2173,6 +2195,7 @@ function assinarMinhas() {
     query(collection(db, "anotacoes"), where("cadeteId", "==", perfil.cadeteId)),
     (snap) => {
       minhas = snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort(porData);
+      minhasDoServidor = !snap.metadata.fromCache;
       carregarDefesasMinhas();
       desenharMinhas();
     },
@@ -2183,6 +2206,20 @@ function assinarMinhas() {
   ));
 }
 
+/**
+ * Texto da defesa: se a cópia do aparelho é a mesma versão (enviadaEm = defesaEm da anotação, gravados juntos),
+ * não lê de novo do servidor; senão lê do servidor.
+ */
+async function defesaTexto(a) {
+  const ref = doc(db, "anotacoes", a.id, "defesa", "texto");
+  try {
+    const c = await getDocFromCache(ref);
+    const e = c.exists() && c.data().enviadaEm;
+    if (e && a.defesaEm && e.seconds === a.defesaEm.seconds && !c.metadata.hasPendingWrites) return c;
+  } catch {}
+  return getDoc(ref);
+}
+
 /** Busca o texto da defesa das anotações que já têm defesa (só quando muda). */
 async function carregarDefesasMinhas() {
   for (const a of minhas) {
@@ -2190,7 +2227,7 @@ async function carregarDefesasMinhas() {
     const versao = a.defesaEm.seconds;
     if (defesas[a.id] && defesas[a.id].versao === versao) continue;
     try {
-      const s = await getDoc(doc(db, "anotacoes", a.id, "defesa", "texto"));
+      const s = await defesaTexto(a);
       if (s.exists()) defesas[a.id] = { ...s.data(), versao };
     } catch (err) { console.error(err); }
   }
@@ -2248,7 +2285,9 @@ setInterval(desenharAvisoPrazo, 60000);
 // Quando o cadete está com a aba "Minhas anotações" aberta e a página visível, cada anotação (AAD ou FO+)
 // ainda sem ciência recebe "cienteEm" (hora do servidor). Gravado uma única vez; as regras impedem mudar depois.
 const cienciaEnviada = new Set();
+let minhasDoServidor = false;   // a ciência só é gravada com as anotações confirmadas pelo servidor (não com a cópia local)
 function registrarCiencia() {
+  if (!minhasDoServidor) return;
   if (!perfil || !perfil.cadeteId || abaAtual !== "minhas" || document.hidden || $("#v-app").hidden) return;
   minhas.filter((a) => !a.cienteEm && !cienciaEnviada.has(a.id)).forEach((a) => {
     cienciaEnviada.add(a.id);
@@ -2536,8 +2575,7 @@ function assinarCadetesCompletos() {
     cadetesCompletos = true;
     aplicarCadetes(snap.docs.map((d) => ({ id: d.id, ...d.data() })));
     desenharAcessos();
-    ajustarTemConta();
-    if (!(snap.metadata && snap.metadata.fromCache)) manterResumosCadetes();
+    if (!(snap.metadata && snap.metadata.fromCache)) { ajustarTemConta(); manterResumosCadetes(); }   // só grava com dados do servidor
   }, (err) => console.error(err)));
 }
 
@@ -2973,18 +3011,49 @@ function assinarSemana() {
     (err) => console.error(err)
   ));
   assinarEscalasDosi(W);
-  assinar("namces", "todas", () => onSnapshot(collection(db, "namces"), (snap) => {
-    namces = {};
-    snap.docs.forEach((d) => { namces[d.id] = { id: d.id, ...d.data() }; });
-    namcesCarregadas = true;
-    assinarEscalasDosi(semanaW);
-    rotularCiclos();
-    desenharSemana();
-    desenharAtual();
-    if (escalasProntas) desenharEscalas();
-  }, (err) => console.error(err)));
+  assinarNamces();
   desenharAtual();
   desenharSemana();
+}
+
+// NAMCEs: as das últimas 6 semanas ficam ao vivo; as mais antigas, com NAMCE e Planilha publicadas, não mudam mais
+// (travadas nas regras) e vêm da cópia do aparelho, conferida pela contagem no servidor (1 leitura). (03/12)
+let namcesAntigas = null, namcesRecentes = null, limiteNamces = 0;
+const namceTravada = (n) => n.status === "publicada" && n.planilha && n.planilha.status === "publicada";
+function aplicarNamces() {
+  if (!namcesAntigas || !namcesRecentes) return;
+  namces = { ...namcesAntigas, ...namcesRecentes };
+  namcesCarregadas = true;
+  assinarEscalasDosi(semanaW);
+  rotularCiclos();
+  desenharSemana();
+  desenharAtual();
+  if (escalasProntas) desenharEscalas();
+}
+function assinarNamces() {
+  if (!limiteNamces) limiteNamces = Date.now() - 42 * DIA;
+  const lim = Timestamp.fromMillis(limiteNamces);
+  assinar("namces", limiteNamces, () => {
+    namcesAntigas = null; namcesRecentes = null;
+    carregarNamcesAntigas(query(collection(db, "namces"), where("prazo", "<", lim)));
+    return onSnapshot(query(collection(db, "namces"), where("prazo", ">=", lim)), (snap) => {
+      namcesRecentes = {};
+      snap.docs.forEach((d) => { namcesRecentes[d.id] = { id: d.id, ...d.data() }; });
+      aplicarNamces();
+    }, (err) => console.error(err));
+  });
+}
+async function carregarNamcesAntigas(q) {
+  const mapa = (docs) => Object.fromEntries(docs.map((d) => [d.id, { id: d.id, ...d.data() }]));
+  try {
+    const [cache, total] = await Promise.all([getDocsFromCache(q).catch(() => null), getCountFromServer(q)]);
+    if (cache && cache.size === total.data().count && cache.docs.every((d) => namceTravada(d.data()))) namcesAntigas = mapa(cache.docs);
+    else namcesAntigas = mapa((await getDocs(q)).docs);
+  } catch (err) {
+    console.error(err);
+    try { namcesAntigas = mapa((await getDocs(q)).docs); } catch (e) { console.error(e); namcesAntigas = {}; }
+  }
+  aplicarNamces();
 }
 
 /** Escalas que bloqueiam blocos na dosimetria: só enquanto a NAMCE da semana não foi publicada (depois, não servem mais). */
@@ -3638,7 +3707,7 @@ async function carregarDefesas(linhas, redesenhar) {
   faltam.forEach((a) => carregandoDefesa.add(a.id));
   await Promise.all(faltam.map(async (a) => {
     try {
-      const s = await getDoc(doc(db, "anotacoes", a.id, "defesa", "texto"));
+      const s = await defesaTexto(a);
       defesas[a.id] = { ...(s.exists() ? s.data() : { texto: "(defesa não encontrada)" }), versao: a.defesaEm.seconds };
     } catch (err) { console.error(err); falhaDefesa[a.id] = Date.now(); }
     carregandoDefesa.delete(a.id);
