@@ -554,7 +554,7 @@ export function ligarCadetes(registros, cadetes) {
   const tk = cadetes.filter((c) => c.ativo !== false && !c.unidoA).map((c) => ({ c, t: new Set(tokens(c.nome)) }));   // aproximação só com ativos
   const ligados = [], soltos = [];
   for (const r of registros) {
-    let cad = null, aprox = false;
+    let cad = null, aprox = false, candidatos = null;
     const exatos = porNome.get(normNome(r.nome)) || [];
     // vários com o mesmo nome: vale o único cadastro ativo (formados/unidos ficam inativos e não atrapalham)
     const validos = exatos.length > 1 ? exatos.filter((c) => c.ativo !== false && !c.unidoA) : exatos;
@@ -578,8 +578,14 @@ export function ligarCadetes(registros, cadetes) {
         });
         if (cont.length === 1) { cad = cont[0].c; aprox = true; }
       }
+      // ligado por aproximação: guarda os cadetes mais parecidos para a troca na prévia (o escolhido primeiro)
+      if (cad) {
+        const notas = tk.map(({ c, t }) => { let comum = 0; a.forEach((x) => { if (t.has(x)) comum++; }); return { c, n: comum / Math.max(a.size, t.size), comum }; })
+          .filter((x) => x.comum > 0 && x.c !== cad).sort((x, y) => y.n - x.n || y.comum - x.comum).slice(0, 5).map((x) => x.c);
+        candidatos = [cad, ...notas];
+      }
     }
-    if (cad) ligados.push({ ...r, cadete: cad, aproximado: aprox });
+    if (cad) ligados.push({ ...r, cadete: cad, aproximado: aprox, ...(candidatos ? { candidatos } : {}) });
     else soltos.push(r.nome);
   }
   return { ligados, soltos: [...new Set(soltos)] };
