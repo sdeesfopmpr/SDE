@@ -10,7 +10,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <meta name="apple-mobile-web-app-title" content="SDE">
 <meta name="application-name" content="SDE">
-<meta name="sde-versao" content="2026-12-07.2">
+<meta name="sde-versao" content="2026-12-08.1">
 <title>SDE · EsFO</title>
 <script>try { if (localStorage.getItem("sde-tema") === "escuro") document.documentElement.dataset.tema = "escuro"; } catch (e) {}</script>
 <style>
@@ -4663,10 +4663,27 @@ function desenharImportacao() {
       h("tbody", {}, linhas.map((r) => {
         const cb = h("input", { type: "checkbox", "aria-label": "Importar" }); cb.checked = !imp.desmarcados.has(r.chave);
         cb.addEventListener("change", () => { if (cb.checked) imp.desmarcados.delete(r.chave); else imp.desmarcados.add(r.chave); desenharImportacao(); });
+        // ligado por aproximação: mostra o nome completo do cadastro e deixa trocar o cadete entre os mais parecidos
+        let celCadete = h("strong", {}, r.cadete.guerra);
+        if (r.aproximado || r.trocado) {
+          const cands = r.candidatos || [r.cadete];
+          const sel = h("select", { class: "sel-cadete", "aria-label": "Cadete do cadastro" },
+            cands.map((c) => h("option", { value: c.id }, `${c.guerra} — ${c.nome}${c.ano ? " · " + turmaCurta(c) : ""}`)));
+          sel.value = r.cadete.id;
+          sel.addEventListener("change", () => {
+            const novo = cands.find((c) => c.id === sel.value);
+            // vale para todas as linhas do mesmo nome no PDF (o cadete pode aparecer em vários dias)
+            imp.ligados.forEach((x) => { if (x.nome === r.nome) { x.cadete = novo; x.trocado = true; x.aproximado = false; } });
+            desenharImportacao();
+          });
+          celCadete = h("div", {}, h("strong", {}, r.cadete.guerra), h("div", { class: "ajuda", style: "margin:2px 0 4px" }, r.cadete.nome), sel);
+        }
         return h("tr", {},
           h("td", {}, cb),
-          h("td", {}, h("strong", {}, r.cadete.guerra)),
-          h("td", {}, r.nome, r.aproximado ? h("span", { class: "tag aad", style: "margin-left:6px", title: "Nome não idêntico ao cadastro: confira" }, "CONFERIR") : null),
+          h("td", {}, celCadete),
+          h("td", {}, r.nome,
+            r.aproximado ? h("span", { class: "tag aad", style: "margin-left:6px", title: "Nome não idêntico ao cadastro: confira o cadete escolhido ou troque na lista" }, "CONFERIR") : null,
+            r.trocado ? h("span", { class: "tag fo", style: "margin-left:6px", title: "Cadete escolhido por você na lista" }, "ESCOLHIDO") : null),
           h("td", {}, r.servico),
           h("td", {}, dataHoraMs(r.ini)),
           h("td", {}, dataHoraMs(r.fim)));
