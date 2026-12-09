@@ -288,10 +288,14 @@ function lerBoletim(linhas) {
 // "8 nov. 26", "14/11/2026" ou "14 e 15 de novembro" (sem ano: usa o ano do documento). Se a escala
 // separa os cadetes por dia ("Sábado, 14 de Novembro de 2026"), cada cadete fica no dia do seu bloco.
 const RE_DIA_TITULO = /^\s*(domingo|segunda|ter[çc]a|quarta|quinta|sexta|s[áa]bado)(?:-feira)?\s*,?\s*(\d{1,2})\s+de\s+([A-Za-zÀ-ú]+)(?:\s+de\s+(\d{4}))?/i;
+/** Fim de um horário sem hora de término ("23h30min ao término"): o fim do dia, com no mínimo 6 horas de serviço (regra do Leon, 09/12). */
+const fimAoTermino = (iniMin) => Math.max(24 * 60, iniMin + 6 * 60);
 const RE_HORARIO = /(\d{1,2})h(\d{2})?(?:min)?\s*(?:[-–]|às|as|a)\s*(\d{1,2})h(\d{2})?/gi;
 
 /** Dias citados num texto de data ("14 e 15 de novembro", "14 a 16 de nov", "14/11/2026", "8 nov. 26"). */
 function diasDoTexto(txt, anoDoc) {
+  // "Sexta, 11 de dezembro de 2026" / "sexta-feira, 11/12": tira o dia da semana da frente
+  txt = txt.replace(/^\s*(?:segunda|ter[cç]a|quarta|quinta|sexta|s[aá]bado|domingo)(?:-feira)?\s*,?\s*/i, "");
   let m = txt.match(/(\d{1,2})\s+([A-Za-zÀ-ú]{3})[A-Za-zÀ-ú]*\.?\s+(\d{2,4})/);
   if (m && mesDe(m[2]) !== undefined) return [diaBrt(anoDe(m[3]), mesDe(m[2]), +m[1])];
   m = txt.match(/^\s*((?:\d{1,2}\s*(?:,|e|a|-|–)\s*)*\d{1,2})\s*(?:º)?\s+de\s+([A-Za-zÀ-ú]+)(?:\s+de\s+(\d{4}))?/i);
@@ -333,9 +337,9 @@ function lerEspecial(linhas) {
       if (!turnos.length) {
         const ini = [...t.replace(/^.*?Hor[áa]rio:/i, "").matchAll(/(?:([A-Za-zÀ-ú]+)\s*:\s*)?(\d{1,2})h(\d{2})?(?:min)?/gi)]
           .map((m) => ({ rot: semAcento(m[1] || "").toLowerCase(), txt: m[1] || "", min: +m[2] * 60 + +(m[3] || 0) }));
-        ini.forEach((x, i) => { turnos.push([x.min, i + 1 < ini.length ? ini[i + 1].min : 24 * 60]); rotTurnos.push(x.rot); });
+        ini.forEach((x, i) => { turnos.push([x.min, i + 1 < ini.length ? ini[i + 1].min : fimAoTermino(x.min)]); rotTurnos.push(x.rot); });
         if (ini.length) avisos.push(`A escala só informa o horário de início (${ini.map((x) => (x.txt ? x.txt + " " : "") + hhmm(x.min)).join(", ")}): ` +
-          (ini.length > 1 ? "cada período vai até o início do seguinte e o último até o fim do dia." : "considerei até o fim do dia."));
+          (ini.length > 1 ? "cada período vai até o início do seguinte e o último até o fim do dia (mínimo de 6 horas)." : "considerei até o fim do dia (mínimo de 6 horas)."));
       }
     }
   }
@@ -434,7 +438,19 @@ function lerTabela(linhas) {
     const ano = m[4] ? +m[4] : anoDoc, mes = mesDe(m[3]);
     return ano && mes !== undefined ? diaBrt(ano, mes, +m[2]) : null;
   };
-  const turnoDe = (txt) => { const m = [...txt.matchAll(RE_HORARIO)][0]; return m ? [(+m[1]) * 60 + (+(m[2] || 0)), (+m[3]) * 60 + (+(m[4] || 0))] : null; };
+  const turnoDe = (txt) => {
+    const m = [...txt.matchAll(RE_HORARIO)][0];
+    if (m) return [(+m[1]) * 60 + (+(m[2] || 0)), (+m[3]) * 60 + (+(m[4] || 0))];
+    const t = txt.match(/(\d{1,2})h(\d{2})?(?:min)?\s*(?:ao|at[eé]\s+o)\s+t[eé]rmino/i);      // só o início: "23h30min ao término"
+    if (t) { const a = (+t[1]) * 60 + (+(t[2] || 0)); return [a, fimAoTermino(a)]; }
+    return null;
+  };
+  // horário escrito em várias linhas da célula ("18h00min" / "às" / "22h00min"; "23h30min ao" / "término"),
+  // às vezes com o nome da viatura junto ("Duster", "Módulo Móvel"): junta as linhas até formar um horário
+  let horBuf = [], rotuloAberto = null;
+  let secao = "";       // título da tabela ("SEGURANÇA – 1º TURNO", "POLICIAMENTO EXTERNO"), vai no nome do serviço
+  const nomeSecao = (t) => t.toLowerCase().replace(/(^|\s)(\p{L})/gu, (_, a, b) => a + b.toUpperCase()).replace(/\b(De|Da|Do|Dos|Das|E)\b/g, (x) => x.toLowerCase());
+  let ultimaLinha = "";
 
   // percorre as linhas: colunas pelo cabeçalho mais recente
   let col = null, dia = diasData.length === 1 ? diasData[0] : null, ordem = 0;
@@ -446,26 +462,47 @@ function lerTabela(linhas) {
     ordem++;
     if (RE_DIA_TITULO.test(l.texto)) { const d = diaDoTitulo(l.texto); if (d !== null) dia = d; continue; }
     if (/HOR[AÁ]RIO/i.test(l.texto) && /NOME/i.test(l.texto)) {
+      horBuf = []; rotuloAberto = null;
+      const tit = ultimaLinha.trim();
+      if (tit && !/\p{Ll}/u.test(tit) && !/Cad\.|:/.test(tit) && tit.length > 4) secao = nomeSecao(tit);
       const pos = (re) => { const i = l.itens.find((x) => re.test(x.str)); return i ? i : null; };
       const g = pos(/^GRAD/i), n = pos(/^NOME/i), c = pos(/^CPF/i);
       col = { hor: g ? g.x - 5 : (n ? n.x - 100 : 120), nomeIni: g ? g.x + 42 : (n ? n.x - 60 : 0), nomeFim: c ? c.x - 15 : Infinity };
       continue;
     }
+    ultimaLinha = l.texto;
     if (!col || dia === null) continue;
     const hor = l.itens.filter((i) => i.x2 <= col.hor).map((i) => i.str).join(" ");
     const grad = l.itens.filter((i) => i.x2 > col.hor && i.x < col.nomeIni).map((i) => i.str).join(" ").trim();
     const nomeIt = l.itens.filter((i) => i.x >= col.nomeIni && i.x2 <= col.nomeFim);
     const nome = nomeIt.map((i) => i.str).join(" ").replace(/\s+/g, " ").trim();
     horDe.set(ordem, { hor, pagina: l.pagina, y: l.y }); gradDe.set(ordem, grad); nomeDe.set(ordem, nome);
-    const turno = turnoDe(hor);
-    if (turno) bloco(dia).rotulos.push({ turno, ordem });
+    let turno = turnoDe(hor);
+    if (turno) { rotuloAberto = { turno, ordem, linhas: [ordem] }; bloco(dia).rotulos.push(rotuloAberto); horBuf = []; }
+    else if (/\d{1,2}h|^\s*(?:às|as|a|ao|até|término)\b/i.test(hor) || (horBuf.length && /t[eé]rmino/i.test(hor))) {
+      horBuf.push({ hor, ordem });
+      turno = turnoDe(horBuf.map((x) => x.hor).join(" "));
+      if (turno) {
+        const ls = horBuf.map((x) => x.ordem);
+        rotuloAberto = { turno, ordem: ls.reduce((a, x) => a + x, 0) / ls.length, linhas: ls };
+        bloco(dia).rotulos.push(rotuloAberto);
+        horBuf = [];
+      }
+    } else if (rotuloAberto && hor.trim() && !/SOBREAVISO|DIA\s*TODO/i.test(hor)) {
+      // texto da mesma célula abaixo do horário (viatura: "Duster", "Módulo Móvel"): a célula inteira fica
+      // centralizada no grupo, então essas linhas também contam na posição do horário
+      rotuloAberto.linhas.push(ordem);
+      rotuloAberto.ordem = rotuloAberto.linhas.reduce((a, x) => a + x, 0) / rotuloAberto.linhas.length;
+    }
+    // título de seção em maiúsculas caído na coluna do nome ("POLICIAMENTO EXTERNO"): não é cadete
+    if (nome && !/\p{Ll}/u.test(nome)) { if (!grad && nome.length > 4) secao = nomeSecao(nome); continue; }
     if (nome && /[A-Za-zÀ-ú]{2}/.test(nome) && !/\d/.test(nome) && !/^(Cad\.?|PM|Al\.?|Of\.?)(\s|$)/i.test(nome)) {
       // nome que quebrou em duas linhas: 1ª parte na linha do "Cad. 1º", resto na linha do "PM" logo abaixo
       const ant = bloco(dia).pessoas.at(-1);
-      if (ant && ant.ordem === ordem - 1 && /^PM$/i.test(grad) && /Cad/i.test(ant.grad || "")) { ant.nome += " " + nome; continue; }
+      if (ant && ant.ordem === ordem - 1 && /^PM$/i.test(grad) && /Cad/i.test(ant.grad || "")) { ant.nome += " " + nome; ant.fim = ordem; continue; }
       // (Word) 1ª parte numa linha sem graduação, "Cad. 1º PM" sozinho na linha seguinte, resto do nome na outra
-      if (ant && !grad && !ant.grad && ant.ordem === ordem - 2 && /Cad.*PM/i.test(gradDe.get(ordem - 1) || "") && !nomeDe.get(ordem - 1)) { ant.nome += " " + nome; continue; }
-      bloco(dia).pessoas.push({ nome, grad, ordem, sob: /SOBREAVISO/i.test(hor) });
+      if (ant && !grad && !ant.grad && ant.ordem === ordem - 2 && /Cad.*PM/i.test(gradDe.get(ordem - 1) || "") && !nomeDe.get(ordem - 1)) { ant.nome += " " + nome; ant.fim = ordem; continue; }
+      bloco(dia).pessoas.push({ nome, grad, ordem, sob: /SOBREAVISO/i.test(hor), secao });
     }
   }
   if (!blocos.size) {
@@ -495,12 +532,20 @@ function lerTabela(linhas) {
       // o horário é uma célula mesclada centralizada no seu grupo: divide os cadetes (em ordem) em blocos seguidos
       // de modo que o meio de cada bloco fique o mais perto possível da linha do seu horário
       const n = resto.length, k = rotulos.length, INF = 1e9;
-      const custo = (i, j, r) => Math.abs((resto[i].ordem + resto[j].ordem) / 2 - rotulos[r].ordem);
-      const dp = Array.from({ length: k }, () => Array(n).fill(INF)), de = Array.from({ length: k }, () => Array(n).fill(-1));
-      for (let j = 0; j < n; j++) dp[0][j] = Math.max(custo(0, j, 0), 0);
+      // posição na página em pontos (página × 2000 + y): o grupo vai da 1ª linha do 1º nome à última linha do último
+      // nome (nome quebrado conta inteiro); o horário fica no meio das linhas da sua célula. Medido em "linhas" de ~10 pt.
+      const yDe = (o) => { const v = horDe.get(o); return v ? v.pagina * 2000 + v.y : o * 10; };
+      const yRot = rotulos.map((r) => { const ls = r.linhas || [r.ordem]; return ls.reduce((a, o) => a + yDe(o), 0) / ls.length; });
+      const custo = (i, j, r) => {
+        if (resto[i].secao !== resto[j].secao) return INF;     // um horário não junta cadetes de tabelas diferentes
+        return Math.abs((yDe(resto[i].ordem) + yDe(resto[j].fim || resto[j].ordem)) / 2 - yRot[r]) / 10;
+      };
+      // minimiza a soma dos desvios ao quadrado (todos os grupos pesam; 09/12, baile CHOE); "maior" guarda o pior desvio para o aviso
+      const dp = Array.from({ length: k }, () => Array(n).fill(INF)), maior = Array.from({ length: k }, () => Array(n).fill(INF)), de = Array.from({ length: k }, () => Array(n).fill(-1));
+      for (let j = 0; j < n; j++) { const c = custo(0, j, 0); dp[0][j] = c * c; maior[0][j] = c; }
       for (let r = 1; r < k; r++) for (let j = r; j < n; j++) for (let i = r; i <= j; i++) {
-        const c = Math.max(dp[r - 1][i - 1], custo(i, j, r));
-        if (c < dp[r][j]) { dp[r][j] = c; de[r][j] = i; }
+        const cu = custo(i, j, r), c = dp[r - 1][i - 1] + cu * cu;
+        if (c < dp[r][j]) { dp[r][j] = c; maior[r][j] = Math.max(maior[r - 1][i - 1], cu); de[r][j] = i; }
       }
       let j = n - 1;
       for (let r = k - 1; r >= 0; r--) {
@@ -509,7 +554,7 @@ function lerTabela(linhas) {
         j = i - 1;
       }
       // desvio grande (mais de ~1 cadete e meio entre o meio do bloco e o horário): pede conferência
-      if (dp[k - 1][n - 1] > 4.5) avisos.push(`${rotuloDia(d)}: não consegui separar com certeza quem está em cada horário. Confira os horários desse dia.`);
+      if (maior[k - 1][n - 1] > 4.5) avisos.push(`${rotuloDia(d)}: não consegui separar com certeza quem está em cada horário. Confira os horários desse dia.`);
     } else if (rotulos.length) {
       resto.forEach((p) => {
         let melhor = rotulos[0];
@@ -523,7 +568,7 @@ function lerTabela(linhas) {
       const [a, b] = t || [0, 24 * 60];
       if (!t) semTurno++;
       registros.push({ nome: p.nome, inicio: d + a * 60000, fim: d + (b <= a ? b + 1440 : b) * 60000,
-        servico: servicoBase + (p.sob ? (p.diaTodo ? " (sobreaviso, dia todo)" : " (sobreaviso)") : ""), origem: evento });
+        servico: servicoBase + (p.secao ? " · " + p.secao : "") + (p.sob ? (p.diaTodo ? " (sobreaviso, dia todo)" : " (sobreaviso)") : ""), origem: evento });
     }
   }
   if (semTurno) avisos.push(`${semTurno} escalação(ões) sem horário identificado: considerei o dia inteiro.`);
